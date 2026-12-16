@@ -9,6 +9,7 @@ network or touches Ring / Home Assistant -- it only assembles a validated
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,6 +42,7 @@ class Settings:
     event_kinds: frozenset[str] = frozenset({"motion", "ding"})
     notify_on_empty: bool = True
     motion_cooldown: float = 0.0
+    ha_event_type: str = ""
 
     enable_clip: bool = True
     clip_model: str = "ViT-B-32-quickgelu"
@@ -87,6 +89,14 @@ class Settings:
             motion_cooldown=_get_float("MOTION_COOLDOWN", 0.0),
             enable_clip=_get_bool("ENABLE_CLIP", True),
         )
+
+        if event_type := os.environ.get("HA_EVENT_TYPE", "").strip():
+            if not re.fullmatch(r"[a-z0-9_]+", event_type):
+                raise ConfigError(
+                    "HA_EVENT_TYPE must be lower-case letters, digits and underscores, "
+                    f"got {event_type!r}"
+                )
+            settings.ha_event_type = event_type
 
         if settings.motion_cooldown < 0:
             raise ConfigError("MOTION_COOLDOWN must be 0 (off) or a number of seconds")

@@ -51,13 +51,15 @@ class HANotifier:
         *,
         title: str = "Ring",
         image: bytes | None = None,
-    ) -> None:
+    ) -> str | None:
         """POST a notification. Raises :class:`NotifyError` on a non-2xx response.
 
         *image* (JPEG bytes) is uploaded to HA and attached; if the upload fails
-        the alert is still sent, text-only.
+        the alert is still sent, text-only. Returns the uploaded image's serve
+        path, or ``None`` if there wasn't one.
         """
         payload: dict[str, object] = {"message": message, "title": title}
+        ref = None
 
         if image:
             ref = self._upload_image(image)
@@ -80,6 +82,33 @@ class HANotifier:
             raise NotifyError(f"Home Assistant returned {resp.status_code}: {body}")
 
         logger.debug("HA notify ok (%s)", resp.status_code)
+        return ref
+
+    # ----------------------------------------------------------------- events
+
+    def fire_event(self, event_type: str, data: dict[str, object]) -> bool:
+        """Fire a Home Assistant event for automations to trigger on.
+
+        Never raises: an event is a bonus on top of the notification, so a
+        failure (e.g. a token without admin rights) is logged and skipped.
+        """
+        try:
+            resp = requests.post(
+                f"{self._base}/api/events/{event_type}",
+                json=data,
+                headers={**self._auth, "Content-Type": "application/json"},
+                timeout=self._timeout,
+            )
+        except requests.RequestException as exc:
+            logger.warning("Could not fire HA event %s: %s", event_type, exc)
+            return False
+        if not resp.ok:
+            logger.warning(
+                "HA rejected event %s: %s %s (firing events needs an admin user's token)",
+                event_type, resp.status_code, resp.text[:200],
+            )
+            return False
+        return True
 
     # ----------------------------------------------------------------- images
 
