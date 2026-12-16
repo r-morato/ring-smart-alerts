@@ -14,7 +14,7 @@ import signal
 
 from .config import ConfigError, Settings
 from .cooldown import MotionCooldown
-from .detector import Detector, summarize
+from .detector import Detection, Detector, summarize
 from .notifier import HANotifier, NotifyError
 from .ring_client import RingAuthError, RingClient
 
@@ -31,42 +31,78 @@ async def _process_event(
     settings: Settings,
     cooldown: MotionCooldown | None = None,
 ) -> None:
-    try:
-        image = await client.get_snapshot(device)
+    image = await client.get_snapshot(device)
 
-        if image is not None:
-            detections = await asyncio.to_thread(detector.detect, image)
-            phrase = summarize(detections)
-        else:
-            detections = []
-            phrase = "no snapshot available"
+    if image is not None:
+        detections = await asyncio.to_thread(detector.detect, image)
+        phrase = summarize(detections)
+    else:
+        detections = []
+        phrase = "no snapshot available"
 
-        # Only suppress a frame we actually looked at; a missing snapshot still alerts.
-        if image is not None and not detections and not settings.notify_on_empty:
-            logger.info("%s on %s: nothing recognised (suppressed)", event.kind, device.name)
-            return
+    camera = str(getattr(device, "id", None) or device.name)
+    labels = {d.label for d in detections}
+    skipped: str | None = None
+    image_ref: str | None = None
 
-        # Rings always get through; repeated motion that shows nothing new doesn't.
-        camera = str(getattr(device, "id", None) or device.name)
-        labels = {d.label for d in detections}
-        if cooldown and event.kind != "ding" and cooldown.is_repeat(camera, labels):
-            logger.info("%s on %s: %s (cooldown, nothing new)", event.kind, device.name, phrase)
-            return
-
+    # Only suppress a frame we actually looked at; a missing snapshot still alerts.
+    if image is not None and not detections and not settings.notify_on_empty:
+        skipped = "nothing_recognised"
+        logger.info("%s on %s: nothing recognised (suppressed)", event.kind, device.name)
+    # Rings always get through; repeated motion that shows nothing new doesn't.
+    elif cooldown and event.kind != "ding" and cooldown.is_repeat(camera, labels):
+        skipped = "cooldown"
+        logger.info("%s on %s: %s (cooldown, nothing new)", event.kind, device.name, phrase)
+    else:
         verb = "rang the doorbell" if event.kind == "ding" else "motion"
         message = f"{device.name}: {verb} — {phrase}"
         logger.info(message)
+        try:
+            image_ref = await asyncio.to_thread(
+                notifier.notify,
+                message,
+                title=f"Ring – {device.name}",
+                image=image,
+            )
+            if cooldown:
+                cooldown.record(camera, labels)
+        except NotifyError:
+            skipped = "notify_failed"
+            logger.exception("Failed to notify Home Assistant")
 
-        await asyncio.to_thread(
-            notifier.notify,
-            message,
-            title=f"Ring – {device.name}",
-            image=image,
-        )
-        if cooldown:
-            cooldown.record(camera, labels)
-    except NotifyError:
-        logger.exception("Failed to notify Home Assistant")
+    if settings.ha_event_type:
+        data = event_data(device, event, detections, phrase, image is not None, skipped, image_ref)
+        await asyncio.to_thread(notifier.fire_event, settings.ha_event_type, data)
+
+
+def event_data(
+    device,
+    event,
+    detections: list[Detection],
+    phrase: str,
+    had_snapshot: bool,
+    skipped: str | None,
+    image_ref: str | None,
+) -> dict[str, object]:
+    """The data of the Home Assistant event fired for every processed Ring event."""
+    data: dict[str, object] = {
+        "camera": device.name,
+        "device_id": str(getattr(device, "id", "") or ""),
+        "kind": event.kind,
+        "labels": sorted({d.label for d in detections}),
+        "detections": [
+            {"label": d.label, "detail": d.detail, "confidence": round(d.confidence, 2)}
+            for d in detections
+        ],
+        "summary": phrase,
+        "had_snapshot": had_snapshot,
+        "notified": skipped is None,
+    }
+    if skipped:
+        data["skipped"] = skipped
+    if image_ref:
+        data["image"] = image_ref
+    return data
 
 
 async def main() -> None:
@@ -91,6 +127,8 @@ async def main() -> None:
     cooldown = MotionCooldown(settings.motion_cooldown)
     if settings.motion_cooldown > 0:
         logger.info("Motion cooldown: %ss per camera", f"{settings.motion_cooldown:g}")
+    if settings.ha_event_type:
+        logger.info("Firing Home Assistant event %r for every Ring event", settings.ha_event_type)
 
     try:
         await client.connect()
