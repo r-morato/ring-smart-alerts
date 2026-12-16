@@ -33,6 +33,10 @@ it shows something new. A parked car in view gives you one "a car", not one
 every few minutes, but a person walking up afterwards still alerts. Doorbell
 rings are never held back.
 
+Set `HA_EVENT_TYPE` and every Ring event is also fired into Home Assistant as an
+event, so your own automations can react to *what* was seen (see
+[Automations](#automations)).
+
 ---
 
 ## How it fits together
@@ -130,6 +134,7 @@ $EDITOR .env
 | `MIN_CONFIDENCE` | | Default `0.35` |
 | `EVENT_KINDS` | | Default `motion,ding` |
 | `NOTIFY_ON_EMPTY` | | Default `true`; still alert when nothing is recognised |
+| `HA_EVENT_TYPE` | | Default off. Event type to fire in Home Assistant for every Ring event, e.g. `ring_smart_alerts`. Needs an admin user's token |
 | `MOTION_COOLDOWN` | | Default `0` (off). Seconds to stay quiet after a camera's motion alert unless something new shows up, e.g. `120`. Doorbell rings always alert |
 | `ENABLE_CLIP` | | Default `true`; CLIP person/scene refinement. `false` runs plain YOLO |
 | `CLIP_MODEL` / `CLIP_PRETRAINED` | | Default `ViT-B-32-quickgelu` / `openai`. On a Pi try `MobileCLIP-S1` / `datacompdr` |
@@ -163,6 +168,52 @@ Once running you'll see `Listening for Ring events (ding, motion)`. Trigger the
 doorbell and watch for a log line plus a notification on your phone.
 
 ---
+
+## Automations
+
+With `HA_EVENT_TYPE=ring_smart_alerts`, every Ring event the service handles is
+fired into Home Assistant, whether or not a phone notification went out:
+
+```yaml
+event_type: ring_smart_alerts
+data:
+  camera: Front Door
+  device_id: "12345"
+  kind: ding                 # or motion
+  labels: [person]           # coarse YOLO/CLIP labels: person, car, dog, package, animal...
+  detections:
+    - {label: person, detail: courier, confidence: 0.91}
+  summary: a courier
+  had_snapshot: true
+  notified: true             # false when skipped; then "skipped" says why:
+                             # cooldown, nothing_recognised or notify_failed
+  image: /api/image/serve/<id>/original   # when a snapshot was uploaded
+```
+
+That makes the detections usable beyond the phone alert. For example, turn the
+porch light on when a person is seen after dark:
+
+```yaml
+- alias: Porch light for visitors after dark
+  triggers:
+    - trigger: event
+      event_type: ring_smart_alerts
+      event_data:
+        camera: Front Door
+  conditions:
+    - "{{ 'person' in trigger.event.data.labels }}"
+    - condition: state
+      entity_id: sun.sun
+      state: below_horizon
+  actions:
+    - action: light.turn_on
+      target:
+        entity_id: light.porch
+```
+
+Watch them arrive under *Developer tools → Events* by listening for
+`ring_smart_alerts`. If nothing shows up, check the service log for
+`HA rejected event`: firing events needs a token from an admin user.
 
 ## Run as a service (Raspberry Pi / systemd)
 
